@@ -106,6 +106,7 @@ function sigmoid(z: number): number { return 1 / (1 + Math.exp(-Math.max(-30, Ma
 
 export interface FitStats {
   size_a: number; size_b: number; r2: number; auc: number; brier: number;
+  r2_oos: number; auc_oos: number; n_categories: number;
   n_traded: number; n_ranked: number; n_setaside: number; n_total: number; n_peers: number;
   prob_base: number; n_bootstrap: number;
 }
@@ -200,9 +201,22 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const peers = traded.filter((p) => (p.mcap_usd ?? 0) > 0 && p.tvl_usd > 0);
   const lx = peers.map((p) => Math.log(p.tvl_usd)), ly = peers.map((p) => Math.log(p.mcap_usd!));
   const size = huber(lx, ly);
+  // Categories carry their own intercept, shrunk toward zero: a lending protocol and a DEX with the
+  // same TVL need not have the same traded mcap. Every offset is fitted from the snapshot's peers.
+  const tally = new Map<string, number>();
+  for (const p of peers) { const c = p.category ?? 'Other'; tally.set(c, (tally.get(c) ?? 0) + 1); }
+  const cats = [...tally.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 14).map((x) => x[0]);
+  const OTHER = cats.length;
+  const catId = (p: SnapshotProtocol): number => { const i = cats.indexOf(p.category ?? 'Other'); return i < 0 ? OTHER : i; };
+  const offsets = new Array(OTHER + 1).fill(0), counts = new Array(OTHER + 1).fill(0);
+  for (let i = 0; i < peers.length; i++) {
+    const k = catId(peers[i]!), r = ly[i]! - size.a - size.b * lx[i]!;
+    offsets[k] += r; counts[k] += 1;
+  }
+  for (let k = 0; k < offsets.length; k++) offsets[k] = offsets[k]! / (counts[k]! + 5);
   const meanY = ly.reduce((a, b) => a + b, 0) / ly.length;
   let ss = 0, rr = 0;
-  for (let i = 0; i < ly.length; i++) { const pred = size.a + size.b * lx[i]!; ss += (ly[i]! - meanY) ** 2; rr += (ly[i]! - pred) ** 2; }
+  for (let i = 0; i < ly.length; i++) { const pred = size.a + size.b * lx[i]! + offsets[catId(peers[i]!)]!; ss += (ly[i]! - meanY) ** 2; rr += (ly[i]! - pred) ** 2; }
   const r2 = Math.max(0, Math.min(1, 1 - rr / ss));
 
   const allLog = snapshot.protocols.map((p) => Math.log(Math.max(1, p.tvl_usd)));
@@ -211,15 +225,14 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const mean = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
   const sd = (a: number[], m: number) => Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / a.length) || 1;
   const ml = mean(allLog), sl = sd(allLog, ml), mg = mean(allGrow), sg = sd(allGrow, mg), ma = mean(allAge), sa = sd(allAge, ma);
-  const rows: Feat[] = snapshot.protocols.map((p, i) => ({
-    x: [1, (allLog[i]! - ml) / sl, (allGrow[i]! - mg) / sg, (allAge[i]! - ma) / sa],
-    y: isPreToken(p) ? 0 : 1,
-  }));
-  const w = logistic(rows, 320);
-  const oddsOf = (p: SnapshotProtocol, i: number): number => {
-    const f = [(allLog[i]! - ml) / sl, (allGrow[i]! - mg) / sg, (allAge[i]! - ma) / sa];
-    return sigmoid(w[0]! + w[1]! * f[0]! + w[2]! * f[1]! + w[3]! * f[2]!);
+  const features = (p: SnapshotProtocol, i: number): number[] => {
+    const f = [1, (allLog[i]! - ml) / sl, (allGrow[i]! - mg) / sg, (allAge[i]! - ma) / sa];
+    for (let k = 0; k <= OTHER; k++) f.push(catId(p) === k ? 1 : 0);
+    return f;
   };
+  const rows: Feat[] = snapshot.protocols.map((p, i) => ({ x: features(p, i), y: isPreToken(p) ? 0 : 1 }));
+  const w = logistic(rows, 320);
+  const oddsOf = (p: SnapshotProtocol, i: number): number => sigmoid(w.reduce((sum, v, j) => sum + v * features(p, i)[j]!, 0));
   // AUC and Brier are scored in-sample on the sealed snapshot and stated on the cover.
   const pos: number[] = [], neg: number[] = [];
   let brier = 0;
@@ -232,7 +245,37 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   let wins = 0;
   for (const a of pos) for (const b of neg) wins += a > b ? 1 : a === b ? 0.5 : 0;
   const auc = wins / (pos.length * neg.length);
-  const baseAt = (tvl: number) => Math.exp(size.a + size.b * Math.log(Math.max(1, tvl)));
+
+  // Five-fold out-of-sample check, split by the snapshot's own slug order: no fold trains on the
+  // rows it scores. The cover prints these numbers, so the fit cannot be read as an in-sample claim.
+  const fold = (i: number): number => i % 5;
+  const fitSizeOn = (idx: number[]) => {
+    const x = idx.map((i) => lx[i]!), y = idx.map((i) => ly[i]!);
+    const f = huber(x, y);
+    const off = new Array(OTHER + 1).fill(0), cnt = new Array(OTHER + 1).fill(0);
+    for (const i of idx) { const k = catId(peers[i]!); off[k] += ly[i]! - f.a - f.b * lx[i]!; cnt[k] += 1; }
+    for (let k = 0; k < off.length; k++) off[k] = off[k]! / (cnt[k]! + 5);
+    return { f, off };
+  };
+  let oosErr = 0, oosVar = 0, oosPos: number[] = [], oosNeg: number[] = [];
+  for (let k = 0; k < 5; k++) {
+    const trPeers = peers.map((_, i) => i).filter((i) => fold(i) !== k);
+    const tePeers = peers.map((_, i) => i).filter((i) => fold(i) === k);
+    const m = fitSizeOn(trPeers);
+    for (const i of tePeers) { const pred = m.f.a + m.f.b * lx[i]! + m.off[catId(peers[i]!)]!; oosErr += (ly[i]! - pred) ** 2; oosVar += (ly[i]! - meanY) ** 2; }
+    const tr = snapshot.protocols.map((_, i) => i).filter((i) => fold(i) !== k);
+    const te = snapshot.protocols.map((_, i) => i).filter((i) => fold(i) === k);
+    const wf = logistic(tr.map((i) => rows[i]!), 320);
+    for (const i of te) {
+      const p = sigmoid(wf.reduce((sum, v, j) => sum + v * rows[i]!.x[j]!, 0));
+      (rows[i]!.y === 1 ? oosPos : oosNeg).push(p);
+    }
+  }
+  let oosWins = 0;
+  for (const a of oosPos) for (const b of oosNeg) oosWins += a > b ? 1 : a === b ? 0.5 : 0;
+  const r2_oos = Math.max(0, Math.min(1, 1 - oosErr / Math.max(oosVar, 1e-9)));
+  const auc_oos = oosWins / Math.max(1, oosPos.length * oosNeg.length);
+  const baseAt = (tvl: number, cat: number) => Math.exp(size.a + size.b * Math.log(Math.max(1, tvl)) + offsets[cat]!);
 
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const chosen = new Map<string, SnapshotProtocol>();
@@ -245,12 +288,12 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
 
   const scored = [...chosen.values()].map((p) => {
     const i = snapshot.protocols.indexOf(p);
-    const base = baseAt(p.tvl_usd);
+    const base = baseAt(p.tvl_usd, catId(p));
     const odds = oddsOf(p, i);
     const growth = Math.min(120, Math.max(-60, finite(p.change_7d, 0)));
     const growAdj = 1 + growth / 100 * 0.35;
     const implied = Math.max(1, Math.round(base * (0.45 + odds) * growAdj));
-    const [lo, hi] = bootstrapBands(lx, ly, Math.log(Math.max(1, p.tvl_usd)));
+    const [lo, hi] = bootstrapBands(lx, ly, Math.log(Math.max(1, p.tvl_usd)) + offsets[catId(p)]!);
     return { p, base, odds, growAdj, implied, lo: Math.round(lo * (0.45 + odds) * growAdj), hi: Math.round(hi * (0.45 + odds) * growAdj), age: ageDays(snapshot.as_of, p.listed_at) };
   });
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -266,6 +309,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     // Huber's fitted intercept and slope stay in the dossier so the judge can read the curve.
   size_a: Math.round(size.a * 1e4) / 1e4, size_b: Math.round(size.b * 1e4) / 1e4,
     r2: Math.round(r2 * 1e4) / 1e4, auc: Math.round(auc * 1e4) / 1e4, brier: Math.round(brier * 1e4) / 1e4,
+    r2_oos: Math.round(r2_oos * 1e4) / 1e4, auc_oos: Math.round(auc_oos * 1e4) / 1e4, n_categories: OTHER,
     n_traded: traded.length, n_ranked: board.length,
     n_setaside: snapshot.protocols.length - traded.length - board.length,
     n_total: snapshot.protocols.length, n_peers: peers.length, prob_base: Math.round(mean(rows.map((r) => r.y)) * 1e4) / 1e4,

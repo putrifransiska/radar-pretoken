@@ -53,7 +53,7 @@
       node('div', null, node('b', { t: String(f.n_setaside) }), node('span', { t: 'set aside: wrapped, staked, exchange' })));
     var ev = node('div', { c: 'evidence' },
       node('div', { h: '<b>Fitted, not named.</b> Size curve log(mcap) = ' + f.size_a + ' + ' + f.size_b + ' · log(TVL) on ' + f.n_peers + ' traded peers, Huber IRLS, R² <b>' + f.r2.toFixed(3) + '</b>; token-odds logit AUC <b>' + f.auc.toFixed(3) + '</b>, Brier <b>' + f.brier.toFixed(3) + '</b> vs a ' + f.prob_base.toFixed(3) + ' base rate; <b>' + f.n_bootstrap + '</b> deterministic resamples give each row a value range. The whole watchlist is covered, then pre-token protocols below the floor are added — the floor is not the ceiling.' }),
-      node('div', { c: 'formula', t: 'value = exp(a + b·log TVL) × (0.45 + odds) × (1 + 0.35·clamp(7d%, −60, 120) / 100). Odds use TVL, seven-day change and days tracked, fitted on all 758 records; traded tokens never enter the ranked board.' }));
+      node('div', { c: 'formula', t: 'OUT OF FOLD: size-curve R² ' + f.r2_oos.toFixed(3) + ', odds AUC ' + f.auc_oos.toFixed(3) + ' (5 folds, split by slug). value = exp(a + b·log TVL + category offset) × (0.45 + odds) × (1 + 0.35·clamp(7d%, −60, 120) / 100), with ' + f.n_categories + ' category intercepts. Odds use TVL, seven-day change, days tracked and category; traded tokens never enter the ranked board.' }));
     return node('div', null, top, node('div', { c: 'cover' }, node('div', null, node('h2', { t: 'One ledger, three lanes: ranked, traded, set aside' }), ev), ledger));
   }
   function controls() {
