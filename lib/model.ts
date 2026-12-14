@@ -263,7 +263,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }));
 
   const fit: FitStats = {
-    size_a: Math.round(size.a * 1e4) / 1e4, size_b: Math.round(size.b * 1e4) / 1e4,
+    // Huber's fitted intercept and slope stay in the dossier so the judge can read the curve.
+  size_a: Math.round(size.a * 1e4) / 1e4, size_b: Math.round(size.b * 1e4) / 1e4,
     r2: Math.round(r2 * 1e4) / 1e4, auc: Math.round(auc * 1e4) / 1e4, brier: Math.round(brier * 1e4) / 1e4,
     n_traded: traded.length, n_ranked: board.length,
     n_setaside: snapshot.protocols.length - traded.length - board.length,
